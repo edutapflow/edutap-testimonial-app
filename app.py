@@ -511,22 +511,24 @@ def build_local_zip_for_results(results: List[Dict[str, Any]]) -> bytes:
     return buf.getvalue()
 
 
-# ===================== ZIP DOWNLOAD (BUILD ONLY ON CLICK) =====================
+# ===================== ZIP DOWNLOAD VIA SUPABASE LINK =====================
 # WHY THIS EXISTS
-# Streamlit runs this whole file again on EVERY click on the page. The old code
-# called build_zip_for_records(...) directly next to st.download_button(...), so
-# a brand new ZIP was built on every single rerun. Each new ZIP got a new secret
-# /media/<id>.zip address and Streamlit threw the previous one away. By the time
-# the browser asked for the address the button was holding, that ZIP was already
-# gone, and the server answered 500 ("Site wasn't available").
+# Streamlit's own download button keeps the ZIP in the server's memory and hands
+# the browser a secret /media/<id>.zip address. On Render that memory is thrown
+# away whenever the live connection to the browser drops, so by the time the
+# browser asks for the file it is gone and the server answers 500
+# ("Site wasn't available").
 #
 # THE FIX
-# Build the ZIP only when the user presses "Prepare ZIP", keep those exact bytes
-# in st.session_state, and hand the SAME bytes to st.download_button on every
-# later rerun. Same bytes means the same /media address, so the address stays
-# alive and the download works.
+# Build the ZIP, put it in Supabase storage, and show a normal web link.
+# Supabase keeps it on disk, so a dropped connection cannot lose it.
+#
+# KEEPING STORAGE CLEAN - three layers, so nothing piles up:
+#   1. Making a new ZIP deletes the previous one from this session right away.
+#   2. Every upload also sweeps away any ZIP older than one hour.
+#   3. The link itself stops working after one hour.
 
-RECORDS_ZIP_STATE_KEY = "records_zip_cache"
+RECORDS_ZIP_STATE_KEY = "records_zip_link"
 
 
 def _selection_signature(source_rows: List[Dict[str, Any]]) -> str:
@@ -540,49 +542,70 @@ def _selection_signature(source_rows: List[Dict[str, Any]]) -> str:
     return ",".join(str(i) for i in sorted(set(ids)))
 
 
+def _discard_previous_zip() -> None:
+    """Delete the ZIP this session made last time, if any."""
+    old = st.session_state.get(RECORDS_ZIP_STATE_KEY) or {}
+    old_path = old.get("storage_path")
+    if old_path:
+        try:
+            store.delete_temp_zip(old_path)
+        except Exception:
+            pass
+    st.session_state.pop(RECORDS_ZIP_STATE_KEY, None)
+
+
 def render_zip_download_controls(
     source_rows: List[Dict[str, Any]],
     key_prefix: str,
 ) -> None:
     """
-    Two-step ZIP download.
+    Two-step ZIP download through Supabase.
 
-    Step 1: "Prepare ZIP (n)" button -> builds the ZIP once and stores the bytes.
-    Step 2: "Download ZIP (n)" button -> serves those same stored bytes.
+    Step 1: "Prepare ZIP (n)" -> build, upload to Supabase, get a link.
+    Step 2: "Download ZIP (n)" -> a plain link the browser opens directly.
 
-    If the user changes which rows are picked, the stored ZIP no longer matches
-    the new picking, so we go back to step 1 automatically.
+    If the picked rows change, the stored link no longer matches, so the old ZIP
+    is deleted and we go back to step 1.
     """
     signature = _selection_signature(source_rows)
     cache = st.session_state.get(RECORDS_ZIP_STATE_KEY) or {}
 
-    # The stored ZIP matches what is picked right now -> show the real download.
-    if cache.get("signature") == signature and cache.get("data"):
-        st.download_button(
-            f"Download ZIP ({cache.get('count', len(source_rows))})",
-            data=cache["data"],
-            file_name="selected_testimonials.zip",
-            mime="application/zip",
-            type="primary",
-            key=f"{key_prefix}_zip_download",
-        )
+    # A link is ready and still matches what is picked -> show it.
+    if cache.get("signature") == signature and cache.get("url"):
+        try:
+            st.link_button(
+                f"Download ZIP ({cache.get('count', len(source_rows))})",
+                cache["url"],
+                type="primary",
+            )
+        except Exception:
+            # Very old Streamlit without link_button.
+            st.markdown(f"[Download ZIP ({cache.get('count', len(source_rows))})]({cache['url']})")
+        st.caption("Link works for 1 hour, then the file is removed automatically.")
         return
 
-    # Nothing stored for this picking yet -> offer to build it.
+    # The picking changed since the last ZIP -> throw the old one away.
+    if cache and cache.get("signature") != signature:
+        _discard_previous_zip()
+
     if st.button(
         f"Prepare ZIP ({len(source_rows)})",
         type="primary",
         key=f"{key_prefix}_zip_prepare",
     ):
         try:
-            with st.spinner("Preparing ZIP..."):
+            with st.spinner("Building ZIP and uploading..."):
                 zip_bytes = store.build_zip_for_records(source_rows)
-            if not zip_bytes:
-                st.error("Could not build the ZIP. No images were found for the selected rows.")
-                return
+                if not zip_bytes:
+                    st.error("Could not build the ZIP. No images were found for the selected rows.")
+                    return
+                _discard_previous_zip()
+                uploaded = store.upload_zip_for_download(zip_bytes)
+
             st.session_state[RECORDS_ZIP_STATE_KEY] = {
                 "signature": signature,
-                "data": zip_bytes,
+                "url": uploaded.get("url", ""),
+                "storage_path": uploaded.get("storage_path", ""),
                 "count": len(source_rows),
             }
             st.rerun()

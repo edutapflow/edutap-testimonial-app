@@ -316,6 +316,143 @@ def build_zip_for_records(records: Iterable[Dict[str, Any]]) -> bytes:
     return buf.getvalue()
 
 
+# ===================== TEMPORARY ZIP FILES IN SUPABASE =====================
+# WHY THIS EXISTS
+# Streamlit's own download button keeps the ZIP in the server's memory and gives
+# the browser a secret /media/<id>.zip address. On Render that memory is lost
+# whenever the live connection to the browser drops, so the address dies and the
+# browser gets a 500 ("Site wasn't available").
+#
+# THE FIX
+# Put the ZIP in Supabase storage and give the browser a normal web link.
+# Supabase keeps the file on disk, so nothing is lost when the connection drops.
+#
+# KEEPING STORAGE CLEAN
+# Every ZIP is named zip_<seconds>_<random>.zip, so its age can be read straight
+# from its own name. cleanup_old_zips() deletes anything older than one hour and
+# runs automatically every time a new ZIP is made.
+
+ZIP_FOLDER = "_temp_zips"
+ZIP_MAX_AGE_SECONDS = 3600          # one hour
+ZIP_LINK_EXPIRY_SECONDS = 3600      # link stops working after one hour too
+
+
+def _zip_storage_name() -> str:
+    """Name carries the creation time so age can be worked out later."""
+    now = int(time.time())
+    salt = int(time.time() * 1000) % 100000
+    return f"zip_{now}_{salt}.zip"
+
+
+def _zip_age_seconds(name: str) -> Optional[int]:
+    """Read the creation time back out of the file name. None if unreadable."""
+    base = os.path.basename(str(name or ""))
+    if not base.startswith("zip_") or not base.endswith(".zip"):
+        return None
+    parts = base[len("zip_"):-len(".zip")].split("_")
+    if not parts:
+        return None
+    try:
+        created = int(parts[0])
+    except Exception:
+        return None
+    age = int(time.time()) - created
+    return age if age >= 0 else 0
+
+
+def cleanup_old_zips(max_age_seconds: int = ZIP_MAX_AGE_SECONDS) -> int:
+    """
+    Delete temporary ZIPs older than max_age_seconds.
+    Never raises - housekeeping must not break a download.
+    Returns how many files were deleted.
+    """
+    try:
+        client = get_supabase_client()
+        items = client.storage.from_(GENERATED_BUCKET).list(ZIP_FOLDER) or []
+    except Exception:
+        return 0
+
+    stale: List[str] = []
+    for item in items:
+        name = item.get("name") if isinstance(item, dict) else getattr(item, "name", "")
+        if not name:
+            continue
+        age = _zip_age_seconds(name)
+        # Unreadable name -> leave it alone rather than risk deleting something else.
+        if age is not None and age > max_age_seconds:
+            stale.append(f"{ZIP_FOLDER}/{name}")
+
+    if not stale:
+        return 0
+
+    deleted = 0
+    for i in range(0, len(stale), 50):
+        chunk = stale[i:i + 50]
+        try:
+            client.storage.from_(GENERATED_BUCKET).remove(chunk)
+            deleted += len(chunk)
+        except Exception:
+            continue
+    return deleted
+
+
+def delete_temp_zip(storage_path: str) -> bool:
+    """Delete one temporary ZIP straight away. Never raises."""
+    path = str(storage_path or "").strip()
+    if not path or not path.startswith(f"{ZIP_FOLDER}/"):
+        return False
+    try:
+        get_supabase_client().storage.from_(GENERATED_BUCKET).remove([path])
+        return True
+    except Exception:
+        return False
+
+
+def upload_zip_for_download(zip_bytes: bytes) -> Dict[str, Any]:
+    """
+    Put a built ZIP into Supabase and return a link the browser can open.
+
+    Returns {"storage_path": ..., "url": ..., "cleaned": <count>}.
+    """
+    if not zip_bytes:
+        raise ValueError("Cannot upload an empty ZIP.")
+
+    # Housekeeping first, so storage never piles up.
+    cleaned = cleanup_old_zips()
+
+    storage_path = f"{ZIP_FOLDER}/{_zip_storage_name()}"
+    client = get_supabase_client()
+    client.storage.from_(GENERATED_BUCKET).upload(
+        storage_path,
+        zip_bytes,
+        file_options={"content-type": "application/zip"},
+    )
+
+    # A signed link works whether the bucket is public or private.
+    url = ""
+    try:
+        signed = client.storage.from_(GENERATED_BUCKET).create_signed_url(
+            storage_path, ZIP_LINK_EXPIRY_SECONDS
+        )
+        if isinstance(signed, dict):
+            url = signed.get("signedURL") or signed.get("signedUrl") or signed.get("signed_url") or ""
+    except Exception:
+        url = ""
+
+    # Fall back to the plain public link if signing is unavailable.
+    if not url:
+        try:
+            url = client.storage.from_(GENERATED_BUCKET).get_public_url(storage_path)
+        except Exception:
+            url = ""
+
+    if not url:
+        delete_temp_zip(storage_path)
+        raise RuntimeError("ZIP was uploaded but no download link could be created.")
+
+    return {"storage_path": storage_path, "url": url, "cleaned": cleaned}
+
+
 def upload_template_file(local_template_path: str, relative_template_path: str) -> None:
     local = Path(local_template_path)
     if not local.exists():
