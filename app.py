@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -960,7 +961,12 @@ def generate_ui() -> None:
             st.success(f"{len(results)} graphic(s) generated and saved online.")
             st.cache_data.clear()
         except Exception as exc:
+            # Write the real error to the server log (Render > Logs), then show the friendly box.
+            print("SUBMIT_ERROR: " + type(exc).__name__ + ": " + str(exc)[:2000], flush=True)
+            traceback.print_exc()
             st.error(friendly_error_message(exc))
+            with st.expander("Technical details (send this to the technical team)"):
+                st.code(type(exc).__name__ + ": " + str(exc)[:2000])
 
     render_queue_grid()
 

@@ -1884,18 +1884,42 @@ def call_gpt(div_text: str):
             timeout=GPT_TIMEOUT_SEC,
         )
     except Exception as e:
-        raise RuntimeError(f"OpenAI request failed: {e}")
+        print(
+            f"OPENAI_DEBUG: REQUEST_FAILED model={MODEL_NAME} "
+            f"after_seconds={_time.perf_counter() - request_started:.1f} "
+            f"error_type={type(e).__name__} error={e}",
+            flush=True,
+        )
+        raise RuntimeError(f"OpenAI request failed ({type(e).__name__}): {e}")
 
+    req_id = resp.headers.get("x-request-id", "")
     if resp.status_code != 200:
-        raise RuntimeError(f"OpenAI API error {resp.status_code}: {resp.text[:800]}")
+        print(
+            f"OPENAI_DEBUG: API_ERROR model={MODEL_NAME} http_status={resp.status_code} "
+            f"after_seconds={_time.perf_counter() - request_started:.1f} request_id={req_id} "
+            f"body={resp.text[:1500]}",
+            flush=True,
+        )
+        raise RuntimeError(f"OpenAI API error {resp.status_code} (model {MODEL_NAME}): {resp.text[:800]}")
 
     try:
         data = resp.json()
-        print(f"PERF: openai_seconds={_time.perf_counter() - request_started:.2f}; usage={data.get("usage", {})}")
+        print(f"PERF: openai_seconds={_time.perf_counter() - request_started:.2f}; usage={data.get('usage', {})}")
         content = data["choices"][0]["message"]["content"]
+        finish = data["choices"][0].get("finish_reason")
+        print(
+            f"OPENAI_DEBUG: OK_REPLY model={MODEL_NAME} request_id={req_id} "
+            f"finish_reason={finish} content_length={len(content or '')}",
+            flush=True,
+        )
         payload_obj = json.loads(content)
     except Exception as e:
-        raise RuntimeError(f"OpenAI returned an unreadable response: {e}")
+        print(
+            f"OPENAI_DEBUG: UNREADABLE_REPLY model={MODEL_NAME} request_id={req_id} "
+            f"error_type={type(e).__name__} error={e} raw_start={resp.text[:1500]}",
+            flush=True,
+        )
+        raise RuntimeError(f"OpenAI returned an unreadable response ({type(e).__name__}): {e}")
 
     print("\n=== GPT RAW JSON ===")
     print(json.dumps(payload_obj, ensure_ascii=False, indent=2))
